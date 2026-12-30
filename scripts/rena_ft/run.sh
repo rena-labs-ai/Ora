@@ -16,8 +16,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 S3_URIS="${S3_URIS:-}"
 S3_URIS_FILE="${S3_URIS_FILE:-}"
-if [ -z "$S3_URIS" ] && [ -z "$S3_URIS_FILE" ]; then
-  echo "Set S3_URIS (comma-separated) or S3_URIS_FILE (one URI per line)" >&2
+V3_URI="${V3_URI:-}"
+UPLOAD_V3_S3="${UPLOAD_V3_S3:-}"
+if [ -z "$S3_URIS" ] && [ -z "$S3_URIS_FILE" ] && [ -z "$V3_URI" ]; then
+  echo "Set S3_URIS, S3_URIS_FILE, or V3_URI" >&2
   exit 2
 fi
 
@@ -57,23 +59,38 @@ UV_RUN=(uv run --project "$SCRIPT_DIR")
 echo "=== [1/5] Syncing isolated Ora LeRobot environment ==="
 uv sync --project "$SCRIPT_DIR"
 
-echo "=== [2/5] Preparing renav2 S3 dataset(s) ==="
-SOURCE_ARGS=()
-if [ -n "$S3_URIS" ]; then
-  IFS=',' read -ra URI_LIST <<< "$S3_URIS"
-  for uri in "${URI_LIST[@]}"; do
-    trimmed="$(echo "$uri" | xargs)"
-    [ -n "$trimmed" ] && SOURCE_ARGS+=(--source "$trimmed")
-  done
-fi
-[ -n "$S3_URIS_FILE" ] && SOURCE_ARGS+=(--sources-file "$S3_URIS_FILE")
-[ -n "$LOCAL_CACHE_DIR" ] && SOURCE_ARGS+=(--local-cache-dir "$LOCAL_CACHE_DIR")
+echo "=== [2/5] Preparing renav2 dataset(s) ==="
+if [ -n "$V3_URI" ]; then
+  if [[ "$V3_URI" == s3://* ]]; then
+    V3_DIR="$WORK_DIR/data/v3_prebuilt"
+    mkdir -p "$V3_DIR"
+    aws s3 sync "${V3_URI%/}/" "$V3_DIR/" --only-show-errors
+  else
+    V3_DIR="$V3_URI"
+  fi
+else
+  SOURCE_ARGS=()
+  if [ -n "$S3_URIS" ]; then
+    IFS=',' read -ra URI_LIST <<< "$S3_URIS"
+    for uri in "${URI_LIST[@]}"; do
+      trimmed="$(echo "$uri" | xargs)"
+      [ -n "$trimmed" ] && SOURCE_ARGS+=(--source "$trimmed")
+    done
+  fi
+  [ -n "$S3_URIS_FILE" ] && SOURCE_ARGS+=(--sources-file "$S3_URIS_FILE")
+  [ -n "$LOCAL_CACHE_DIR" ] && SOURCE_ARGS+=(--local-cache-dir "$LOCAL_CACHE_DIR")
 
-V3_DIR="$("${UV_RUN[@]}" python "$SCRIPT_DIR/prepare_data.py" \
-  "${SOURCE_ARGS[@]}" \
-  --work-dir "$WORK_DIR/data" \
-  --repo-id "$REPO_ID" \
-  --chunk-size "$PREFERRED_CHUNK" | tail -n 1)"
+  V3_DIR="$("${UV_RUN[@]}" python "$SCRIPT_DIR/prepare_data.py" \
+    "${SOURCE_ARGS[@]}" \
+    --work-dir "$WORK_DIR/data" \
+    --repo-id "$REPO_ID" \
+    --chunk-size "$PREFERRED_CHUNK" | tail -n 1)"
+
+  if [ -n "$UPLOAD_V3_S3" ]; then
+    echo "Caching merged LeRobot v3 dataset to $UPLOAD_V3_S3"
+    aws s3 sync "$V3_DIR/" "${UPLOAD_V3_S3%/}/" --only-show-errors
+  fi
+fi
 echo "Prepared LeRobot v3 dataset: $V3_DIR"
 
 if [ "$REUSE_CODECS" = "1" ] && [ -f "$WORK_DIR/codecs/codec_benchmark.json" ]; then
