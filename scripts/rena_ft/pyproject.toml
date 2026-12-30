@@ -1,0 +1,16 @@
+# Isolated uv environment for fine-tuning and serving LeRobot Ora on renav2.
+# Keeps Ora's main uv.lock untouched and requires no dependency on rena-training.
+[project]
+name = "ora-rena-ft"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    # LeRobot PR #5763 ("feat(ora): add the Ora policy"), pinned to its verified head commit.
+    "lerobot[training,ora,peft-dep] @ git+https://github.com/huggingface/lerobot@5885007e8f13b2a9b1c9d1893f74255b7ec5e062",
+    "boto3>=1.35",
+    "msgpack>=1.0",
+    "numpy>=1.26",
+    "pillow>=10.0",
+    "pyarrow>=17.0",
+    "websockets>=13.0",
+]
