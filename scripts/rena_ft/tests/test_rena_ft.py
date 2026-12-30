@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import prepare_data
 import serve
 import train_codec
+import train_ora
 
 
 def test_clean_v21_strips_openpi_columns_and_flattens_names(tmp_path: Path) -> None:
@@ -140,3 +141,27 @@ def test_msgpack_roundtrip_and_jpeg_decoding() -> None:
     decoded = serve.decode_image_rgb(buf.getvalue())
     assert decoded.shape == (32, 48, 3)
     assert decoded.dtype == np.uint8
+
+
+def test_ensure_5d_images_unsqueezes_only_4d_camera_tensors() -> None:
+    class FakeTensor:
+        def __init__(self, shape: tuple[int, ...]) -> None:
+            self.shape = shape
+            self.ndim = len(shape)
+
+        def unsqueeze(self, dim: int) -> FakeTensor:
+            assert dim == 1
+            return FakeTensor((self.shape[0], 1, *self.shape[1:]))
+
+    batch = {
+        "observation.images.image_0": FakeTensor((4, 3, 240, 320)),
+        "observation.images.image_1": FakeTensor((4, 1, 3, 240, 320)),
+        "observation.state": FakeTensor((4, 1, 7)),
+    }
+    fixed = train_ora.ensure_5d_images(
+        batch, ["observation.images.image_0", "observation.images.image_1"]
+    )
+    assert fixed["observation.images.image_0"].shape == (4, 1, 3, 240, 320)
+    assert fixed["observation.images.image_1"].shape == (4, 1, 3, 240, 320)
+    assert fixed["observation.state"].shape == (4, 1, 7)
+

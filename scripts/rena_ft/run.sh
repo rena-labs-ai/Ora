@@ -22,6 +22,7 @@ CODEC_STEPS="${CODEC_STEPS:-5000}"
 PREFERRED_CHUNK="${PREFERRED_CHUNK:-50}"
 MAX_JOINT_ERR_RAD="${MAX_JOINT_ERR_RAD:-0.05}"
 FORCE_CHUNK="${FORCE_CHUNK:-}"
+REUSE_CODECS="${REUSE_CODECS:-0}"
 
 STEPS="${STEPS:-200}"
 BATCH_SIZE="${BATCH_SIZE:-4}"
@@ -62,19 +63,24 @@ V3_DIR="$("${UV_RUN[@]}" python "$SCRIPT_DIR/prepare_data.py" \
   --chunk-size "$PREFERRED_CHUNK" | tail -n 1)"
 echo "Prepared LeRobot v3 dataset: $V3_DIR"
 
-echo "=== [3/5] Training & benchmarking FSQ action codecs ($CODEC_CANDIDATES) ==="
-CODEC_ARGS=(
-  --data "$V3_DIR"
-  --out-dir "$WORK_DIR/codecs"
-  --candidates "$CODEC_CANDIDATES"
-  --preferred-chunk "$PREFERRED_CHUNK"
-  --max-joint-err-rad "$MAX_JOINT_ERR_RAD"
-  --steps "$CODEC_STEPS"
-  --seed "$SEED"
-)
-[ -n "$FORCE_CHUNK" ] && CODEC_ARGS+=(--force-chunk "$FORCE_CHUNK")
+if [ "$REUSE_CODECS" = "1" ] && [ -f "$WORK_DIR/codecs/codec_benchmark.json" ]; then
+  echo "=== [3/5] Reusing existing codecs from $WORK_DIR/codecs ==="
+  SELECTED_JSON="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["selected"]))' "$WORK_DIR/codecs/codec_benchmark.json")"
+else
+  echo "=== [3/5] Training & benchmarking FSQ action codecs ($CODEC_CANDIDATES) ==="
+  CODEC_ARGS=(
+    --data "$V3_DIR"
+    --out-dir "$WORK_DIR/codecs"
+    --candidates "$CODEC_CANDIDATES"
+    --preferred-chunk "$PREFERRED_CHUNK"
+    --max-joint-err-rad "$MAX_JOINT_ERR_RAD"
+    --steps "$CODEC_STEPS"
+    --seed "$SEED"
+  )
+  [ -n "$FORCE_CHUNK" ] && CODEC_ARGS+=(--force-chunk "$FORCE_CHUNK")
 
-SELECTED_JSON="$("${UV_RUN[@]}" python "$SCRIPT_DIR/train_codec.py" "${CODEC_ARGS[@]}" | tail -n 1)"
+  SELECTED_JSON="$("${UV_RUN[@]}" python "$SCRIPT_DIR/train_codec.py" "${CODEC_ARGS[@]}" | tail -n 1)"
+fi
 cp "$WORK_DIR/codecs/codec_benchmark.json" "$OUT_DIR/"
 cp "$WORK_DIR/codecs/codec_benchmark.md" "$OUT_DIR/"
 
@@ -100,7 +106,7 @@ echo "=== [4/5] Fine-tuning Ora (LoRA r=$LORA_R, steps=$STEPS, chunk=$SELECTED_C
 TRAIN_OUT="$WORK_DIR/train_run"
 rm -rf "$TRAIN_OUT"
 
-"${UV_RUN[@]}" python -m lerobot.scripts.lerobot_train \
+"${UV_RUN[@]}" python "$SCRIPT_DIR/train_ora.py" \
   --dataset.repo_id="$REPO_ID" \
   --dataset.root="$V3_DIR" \
   --dataset.video_backend=pyav \
