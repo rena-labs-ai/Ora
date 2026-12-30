@@ -2,20 +2,28 @@
 # End-to-end headless Ora LoRA fine-tuning runner for renav2 S3 datasets.
 #
 # Usage:
-#   bash scripts/rena_ft/run.sh <OUT_DIR>
+#   S3_URIS="s3://bucket/ds1,s3://bucket/ds2" bash scripts/rena_ft/run.sh <OUT_DIR>
+#   S3_URIS_FILE=/path/to/datasets.txt        bash scripts/rena_ft/run.sh <OUT_DIR>
 #
 # Heavy scratch (raw S3 datasets, v3 conversions, HF cache) stays in WORK_DIR
 # (default: /tmp/ora_rena_work) so OUT_DIR only carries compact deliverables
-# suitable for periodic S3 sync: codec_benchmark.*, selected_codec/, checkpoint/,
-# smoke_report.json, and summary.md.
+# suitable for periodic S3 sync: codec_benchmark.*, selected_codec/,
+# checkpoints/<step>/, checkpoint/ (final), and smoke_report.json.
 set -euo pipefail
 
-OUT_DIR="${1:?Usage: S3_URIS=s3://bucket/dataset bash scripts/rena_ft/run.sh <OUT_DIR>}"
+OUT_DIR="${1:?Usage: S3_URIS=... bash scripts/rena_ft/run.sh <OUT_DIR>}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-S3_URIS="${S3_URIS:?Set S3_URIS to a comma-separated list of s3:// URIs or local dataset paths}"
+S3_URIS="${S3_URIS:-}"
+S3_URIS_FILE="${S3_URIS_FILE:-}"
+if [ -z "$S3_URIS" ] && [ -z "$S3_URIS_FILE" ]; then
+  echo "Set S3_URIS (comma-separated) or S3_URIS_FILE (one URI per line)" >&2
+  exit 2
+fi
+
 REPO_ID="${REPO_ID:-renav2/ora_smoke}"
 WORK_DIR="${WORK_DIR:-/tmp/ora_rena_work}"
+LOCAL_CACHE_DIR="${LOCAL_CACHE_DIR:-}"
 
 CODEC_CANDIDATES="${CODEC_CANDIDATES:-50:10,50:20,10:10}"
 CODEC_STEPS="${CODEC_STEPS:-5000}"
@@ -28,7 +36,7 @@ STEPS="${STEPS:-200}"
 BATCH_SIZE="${BATCH_SIZE:-4}"
 GRAD_ACCUM="${GRAD_ACCUM:-4}"
 SAVE_FREQ="${SAVE_FREQ:-200}"
-LOG_FREQ="${LOG_FREQ:-10}"
+LOG_FREQ="${LOG_FREQ:-20}"
 NUM_WORKERS="${NUM_WORKERS:-4}"
 LR="${LR:-2e-4}"
 LR_END="${LR_END:-2e-5}"
@@ -38,6 +46,7 @@ LORA_ALPHA="${LORA_ALPHA:-32}"
 IMAGE_MAX_PIXELS="${IMAGE_MAX_PIXELS:-81920}"
 SEED="${SEED:-1000}"
 SMOKE_SAMPLES="${SMOKE_SAMPLES:-1}"
+AUG="${AUG:-0}"
 
 mkdir -p "$OUT_DIR" "$WORK_DIR"
 export GIT_LFS_SKIP_SMUDGE=1
@@ -50,11 +59,15 @@ uv sync --project "$SCRIPT_DIR"
 
 echo "=== [2/5] Preparing renav2 S3 dataset(s) ==="
 SOURCE_ARGS=()
-IFS=',' read -ra URI_LIST <<< "$S3_URIS"
-for uri in "${URI_LIST[@]}"; do
-  trimmed="$(echo "$uri" | xargs)"
-  [ -n "$trimmed" ] && SOURCE_ARGS+=(--source "$trimmed")
-done
+if [ -n "$S3_URIS" ]; then
+  IFS=',' read -ra URI_LIST <<< "$S3_URIS"
+  for uri in "${URI_LIST[@]}"; do
+    trimmed="$(echo "$uri" | xargs)"
+    [ -n "$trimmed" ] && SOURCE_ARGS+=(--source "$trimmed")
+  done
+fi
+[ -n "$S3_URIS_FILE" ] && SOURCE_ARGS+=(--sources-file "$S3_URIS_FILE")
+[ -n "$LOCAL_CACHE_DIR" ] && SOURCE_ARGS+=(--local-cache-dir "$LOCAL_CACHE_DIR")
 
 V3_DIR="$("${UV_RUN[@]}" python "$SCRIPT_DIR/prepare_data.py" \
   "${SOURCE_ARGS[@]}" \
@@ -67,7 +80,7 @@ if [ "$REUSE_CODECS" = "1" ] && [ -f "$WORK_DIR/codecs/codec_benchmark.json" ]; 
   echo "=== [3/5] Reusing existing codecs from $WORK_DIR/codecs ==="
   SELECTED_JSON="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["selected"]))' "$WORK_DIR/codecs/codec_benchmark.json")"
 else
-  echo "=== [3/5] Training & benchmarking FSQ action codecs ($CODEC_CANDIDATES) ==="
+  echo "=== [3/5] Training & benchmarking FSQ action codecs ($CODEC_CANDIDATES, $CODEC_STEPS steps) ==="
   CODEC_ARGS=(
     --data "$V3_DIR"
     --out-dir "$WORK_DIR/codecs"
@@ -102,9 +115,54 @@ if [ "$SELECTED_CHUNK" != "$PREFERRED_CHUNK" ]; then
     --restats > /dev/null
 fi
 
-echo "=== [4/5] Fine-tuning Ora (LoRA r=$LORA_R, steps=$STEPS, chunk=$SELECTED_CHUNK) ==="
+echo "=== [4/5] Fine-tuning Ora (LoRA r=$LORA_R, steps=$STEPS, batch=${BATCH_SIZE}x${GRAD_ACCUM}, chunk=$SELECTED_CHUNK) ==="
 TRAIN_OUT="$WORK_DIR/train_run"
 rm -rf "$TRAIN_OUT"
+mkdir -p "$OUT_DIR/checkpoints"
+
+# Copy each finished LoRA adapter (no optimizer state) into OUT_DIR as training runs so
+# periodic S3 sync preserves intermediate steps for multi-checkpoint sim evaluation.
+sweep_checkpoints() {
+  local ckpt_root="$TRAIN_OUT/checkpoints"
+  [ -L "$ckpt_root/last" ] || return 0
+  local latest
+  latest="$(basename "$(readlink -f "$ckpt_root/last")")"
+  for dir in "$ckpt_root"/[0-9]*; do
+    [ -d "$dir/pretrained_model" ] || continue
+    local step
+    step="$(basename "$dir")"
+    if [ "$((10#$step))" -gt "$((10#$latest))" ]; then
+      continue
+    fi
+    local dest="$OUT_DIR/checkpoints/$step"
+    if [ ! -f "$dest/.copied" ]; then
+      local tmp="$OUT_DIR/checkpoints/.${step}.tmp"
+      rm -rf "$tmp" "$dest"
+      cp -rL "$dir/pretrained_model" "$tmp"
+      touch "$tmp/.copied"
+      mv "$tmp" "$dest"
+    fi
+  done
+}
+
+(
+  while true; do
+    sleep 30
+    sweep_checkpoints || true
+  done
+) &
+SWEEPER_PID=$!
+trap 'kill "$SWEEPER_PID" 2>/dev/null || true' EXIT
+
+EXTRA_TRAIN_ARGS=()
+if [ "$AUG" = "1" ]; then
+  EXTRA_TRAIN_ARGS+=(
+    --dataset.image_transforms.enable=true
+    --dataset.image_transforms.max_num_transforms=2
+    --dataset.image_transforms.random_order=false
+    '--dataset.image_transforms.tfs={"rotation":{"weight":1.0,"type":"RandomRotation","kwargs":{"degrees":[-5.0,5.0],"interpolation":"bilinear"}},"color":{"weight":1.0,"type":"ColorJitter","kwargs":{"brightness":0.2,"contrast":[0.8,1.2],"saturation":[0.8,1.2],"hue":0.05}}}'
+  )
+fi
 
 "${UV_RUN[@]}" python "$SCRIPT_DIR/train_ora.py" \
   --dataset.repo_id="$REPO_ID" \
@@ -140,7 +198,11 @@ rm -rf "$TRAIN_OUT"
   --env_eval_freq=0 \
   --seed="$SEED" \
   --job_name="ora_renav2_${SELECTED_TAG}" \
-  --output_dir="$TRAIN_OUT"
+  --output_dir="$TRAIN_OUT" \
+  "${EXTRA_TRAIN_ARGS[@]}"
+
+kill "$SWEEPER_PID" 2>/dev/null || true
+sweep_checkpoints
 
 FINAL_CKPT="$TRAIN_OUT/checkpoints/last/pretrained_model"
 rm -rf "$OUT_DIR/checkpoint"
@@ -157,3 +219,4 @@ echo "=== [5/5] Running post-train inference + latency smoke check ==="
 
 echo "=== Done. Deliverables written to $OUT_DIR ==="
 ls -lh "$OUT_DIR"
+ls -lh "$OUT_DIR/checkpoints"

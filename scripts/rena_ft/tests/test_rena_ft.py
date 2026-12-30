@@ -24,19 +24,37 @@ import train_ora
 def test_clean_v21_strips_openpi_columns_and_flattens_names(tmp_path: Path) -> None:
     meta = tmp_path / "meta"
     data = tmp_path / "data/chunk-000"
+    extra_cam = tmp_path / "videos/chunk-000/observation.images.image_3"
+    keep_cam = tmp_path / "videos/chunk-000/observation.images.image_0"
     meta.mkdir(parents=True)
     data.mkdir(parents=True)
+    extra_cam.mkdir(parents=True)
+    keep_cam.mkdir(parents=True)
+    (extra_cam / "episode_000000.mp4").write_bytes(b"unused")
+    (keep_cam / "episode_000000.mp4").write_bytes(b"keep")
 
     info = {
         "features": {
             "action": {"shape": [7], "names": {"motors": ["joint_1", "gripper"]}},
+            "observation.images.image_0": {"shape": [480, 640, 3]},
+            "observation.images.image_3": {"shape": [480, 640, 3]},
             "observation.task_stage": {"shape": [1]},
             "annotation.bbox_normalized": {"shape": [4]},
         }
     }
     (meta / "info.json").write_text(json.dumps(info))
     (meta / "episodes_stats.jsonl").write_text(
-        json.dumps({"episode_index": 0, "stats": {"action": {}, "observation.task_stage": {}}}) + "\n"
+        json.dumps(
+            {
+                "episode_index": 0,
+                "stats": {
+                    "action": {},
+                    "observation.images.image_3": {},
+                    "observation.task_stage": {},
+                },
+            }
+        )
+        + "\n"
     )
     pq.write_table(
         pa.table({"action": [[0.1, 0.2]], "observation.task_stage": [1], "annotation.bbox_normalized": [[0.0]]}),
@@ -46,12 +64,30 @@ def test_clean_v21_strips_openpi_columns_and_flattens_names(tmp_path: Path) -> N
     prepare_data.clean_v21(tmp_path)
 
     cleaned_info = json.loads((meta / "info.json").read_text())
-    assert list(cleaned_info["features"]) == ["action"]
+    assert list(cleaned_info["features"]) == ["action", "observation.images.image_0"]
     assert cleaned_info["features"]["action"]["names"] == ["joint_1", "gripper"]
+    assert not extra_cam.exists()
+    assert keep_cam.exists()
 
     cleaned_stats = json.loads((meta / "episodes_stats.jsonl").read_text().strip())
     assert list(cleaned_stats["stats"]) == ["action"]
     assert pq.read_table(data / "episode_000000.parquet").column_names == ["action"]
+
+
+def test_load_sources_and_hardlink_copy(tmp_path: Path) -> None:
+    src_file = tmp_path / "sources.txt"
+    src_file.write_text("# comment\n\ns3://bucket/a\ns3://bucket/b\n")
+    assert prepare_data.load_sources(["s3://bucket/x"], src_file) == [
+        "s3://bucket/x",
+        "s3://bucket/a",
+        "s3://bucket/b",
+    ]
+
+    src_mp4 = tmp_path / "ep.mp4"
+    dst_mp4 = tmp_path / "ep_copy.mp4"
+    src_mp4.write_bytes(b"video-bytes")
+    prepare_data._copy_hardlink_mp4(str(src_mp4), str(dst_mp4))
+    assert src_mp4.stat().st_ino == dst_mp4.stat().st_ino
 
 
 def test_extract_relative_chunks_respects_episode_boundaries_and_gripper(tmp_path: Path) -> None:
