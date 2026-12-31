@@ -57,7 +57,15 @@ def test_clean_v21_strips_openpi_columns_and_flattens_names(tmp_path: Path) -> N
         + "\n"
     )
     pq.write_table(
-        pa.table({"action": [[0.1, 0.2]], "observation.task_stage": [1], "annotation.bbox_normalized": [[0.0]]}),
+        pa.table(
+            {
+                "observation.state": pa.array([[0.1, 0.2]], type=pa.list_(pa.float64())),
+                "action": pa.array([[0.1, 0.2]], type=pa.list_(pa.float64())),
+                "timestamp": pa.array([0.04], type=pa.float64()),
+                "observation.task_stage": [1],
+                "annotation.bbox_normalized": [[0.0]],
+            }
+        ),
         data / "episode_000000.parquet",
     )
 
@@ -71,7 +79,11 @@ def test_clean_v21_strips_openpi_columns_and_flattens_names(tmp_path: Path) -> N
 
     cleaned_stats = json.loads((meta / "episodes_stats.jsonl").read_text().strip())
     assert list(cleaned_stats["stats"]) == ["action"]
-    assert pq.read_table(data / "episode_000000.parquet").column_names == ["action"]
+    cleaned_table = pq.read_table(data / "episode_000000.parquet")
+    assert cleaned_table.column_names == ["observation.state", "action", "timestamp"]
+    assert cleaned_table.schema.field("observation.state").type == pa.list_(pa.float32())
+    assert cleaned_table.schema.field("action").type == pa.list_(pa.float32())
+    assert cleaned_table.schema.field("timestamp").type == pa.float32()
 
 
 def test_load_sources_and_hardlink_copy(tmp_path: Path) -> None:

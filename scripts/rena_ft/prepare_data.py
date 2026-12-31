@@ -11,6 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 # Columns excluded from LeRobot v3 training: openpi-only fields (scalar task_stage and all-NaN
@@ -22,6 +23,15 @@ DROP_COLUMNS = (
     "observation.images.image_4",
 )
 DROP_VIDEO_KEYS = ("observation.images.image_3", "observation.images.image_4")
+CANONICAL_PARQUET_TYPES = {
+    "observation.state": pa.list_(pa.float32()),
+    "action": pa.list_(pa.float32()),
+    "timestamp": pa.float32(),
+    "frame_index": pa.int64(),
+    "episode_index": pa.int64(),
+    "index": pa.int64(),
+    "task_index": pa.int64(),
+}
 READY_MARKER = ".ora_rena_ready"
 
 
@@ -139,9 +149,24 @@ def clean_v21(root: Path) -> None:
 
     for parquet_path in sorted(root.glob("data/**/*.parquet")):
         table = pq.read_table(parquet_path)
-        keep = [c for c in table.column_names if c not in DROP_COLUMNS]
-        if len(keep) != len(table.column_names):
-            pq.write_table(table.select(keep), parquet_path)
+        present = [c for c in table.column_names if c not in DROP_COLUMNS]
+        canonical_order = [c for c in CANONICAL_PARQUET_TYPES if c in present]
+        extra = [c for c in present if c not in CANONICAL_PARQUET_TYPES]
+        keep = canonical_order + extra
+        changed = keep != table.column_names
+        if changed:
+            table = table.select(keep)
+
+        # Deployment datasets store float64 while lab datasets store float32; cast both to
+        # float32 so multi-dataset parquet merge never fails on mixed dtypes.
+        fields = []
+        for field in table.schema:
+            target = CANONICAL_PARQUET_TYPES.get(field.name, field.type)
+            if field.type != target:
+                changed = True
+            fields.append(pa.field(field.name, target))
+        if changed:
+            pq.write_table(table.cast(pa.schema(fields)), parquet_path)
 
 
 def recompute_relative_stats(repo_id: str, root: Path, chunk_size: int) -> None:
@@ -296,6 +321,7 @@ def prepare_datasets(
             f"--new_root={merged}",
             "--operation.type=merge",
             "--operation.concatenate_videos=false",
+            "--operation.concatenate_data=false",
             f"--operation.repo_ids={json.dumps([r for r, _ in converted])}",
             f"--operation.roots={json.dumps([str(p) for _, p in converted])}",
         ],
