@@ -19,6 +19,7 @@ import prepare_data
 import serve
 import train_codec
 import train_ora
+import validate_data
 
 
 def test_clean_v21_strips_openpi_columns_and_flattens_names(tmp_path: Path) -> None:
@@ -226,4 +227,60 @@ def test_ensure_5d_images_unsqueezes_only_4d_camera_tensors() -> None:
     assert fixed["observation.images.image_0"].shape == (4, 1, 3, 240, 320)
     assert fixed["observation.images.image_1"].shape == (4, 1, 3, 240, 320)
     assert fixed["observation.state"].shape == (4, 1, 7)
+
+
+def test_validate_metadata_and_parquets_passes_and_catches_drift(tmp_path: Path) -> None:
+    meta = tmp_path / "meta"
+    data = tmp_path / "data/chunk-000"
+    meta.mkdir(parents=True)
+    data.mkdir(parents=True)
+
+    cam_feat = {"dtype": "video", "shape": [480, 640, 3], "info": {"video.codec": "h264"}}
+    (meta / "info.json").write_text(
+        json.dumps(
+            {
+                "fps": 25,
+                "total_episodes": 2,
+                "total_frames": 2,
+                "features": {
+                    "observation.images.image_0": cam_feat,
+                    "observation.images.image_1": cam_feat,
+                    "observation.images.image_2": cam_feat,
+                    "observation.state": {"dtype": "float32", "shape": [7]},
+                    "action": {"dtype": "float32", "shape": [7]},
+                },
+            }
+        )
+    )
+    (meta / "stats.json").write_text(
+        json.dumps(
+            {
+                "observation.state": {"q01": [0.0] * 7, "q99": [1.0] * 7},
+                "action": {"q01": [-0.1] * 7, "q99": [0.1] * 7},
+            }
+        )
+    )
+    row_f32 = pa.table(
+        {
+            "observation.state": pa.array([[0.0] * 7], type=pa.list_(pa.float32())),
+            "action": pa.array([[0.0] * 7], type=pa.list_(pa.float32())),
+        }
+    )
+    pq.write_table(row_f32, data / "file-000.parquet")
+    pq.write_table(row_f32, data / "file-001.parquet")
+
+    report = validate_data.validate_metadata_and_parquets(tmp_path)
+    assert report["parquet_files"] == 2
+    assert report["video_codec"] == "h264"
+
+    # Mixed float64 in a second shard must be caught loudly.
+    row_f64 = pa.table(
+        {
+            "observation.state": pa.array([[0.0] * 7], type=pa.list_(pa.float64())),
+            "action": pa.array([[0.0] * 7], type=pa.list_(pa.float32())),
+        }
+    )
+    pq.write_table(row_f64, data / "file-001.parquet")
+    with pytest.raises(ValueError, match="schema drift"):
+        validate_data.validate_metadata_and_parquets(tmp_path)
 

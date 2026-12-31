@@ -26,6 +26,7 @@ fi
 REPO_ID="${REPO_ID:-renav2/ora_smoke}"
 WORK_DIR="${WORK_DIR:-/tmp/ora_rena_work}"
 LOCAL_CACHE_DIR="${LOCAL_CACHE_DIR:-}"
+VALIDATE_ONLY="${VALIDATE_ONLY:-0}"
 
 CODEC_CANDIDATES="${CODEC_CANDIDATES:-50:10,50:20,10:10}"
 CODEC_STEPS="${CODEC_STEPS:-5000}"
@@ -85,13 +86,24 @@ else
     --work-dir "$WORK_DIR/data" \
     --repo-id "$REPO_ID" \
     --chunk-size "$PREFERRED_CHUNK" | tail -n 1)"
-
-  if [ -n "$UPLOAD_V3_S3" ]; then
-    echo "Caching merged LeRobot v3 dataset to $UPLOAD_V3_S3"
-    aws s3 sync "$V3_DIR/" "${UPLOAD_V3_S3%/}/" --only-show-errors
-  fi
 fi
 echo "Prepared LeRobot v3 dataset: $V3_DIR"
+
+echo "=== [2b/5] Validating merged LeRobot v3 dataset ==="
+"${UV_RUN[@]}" python "$SCRIPT_DIR/validate_data.py" \
+  --data "$V3_DIR" \
+  --repo-id "$REPO_ID" \
+  --out "$OUT_DIR/validation_report.json"
+
+if [ -z "$V3_URI" ] && [ -n "$UPLOAD_V3_S3" ]; then
+  echo "Caching validated LeRobot v3 dataset to $UPLOAD_V3_S3"
+  aws s3 sync "$V3_DIR/" "${UPLOAD_V3_S3%/}/" --only-show-errors
+fi
+
+if [ "$VALIDATE_ONLY" = "1" ]; then
+  echo "=== VALIDATE_ONLY=1: dataset validation passed; exiting early ==="
+  exit 0
+fi
 
 if [ "$REUSE_CODECS" = "1" ] && [ -f "$WORK_DIR/codecs/codec_benchmark.json" ]; then
   echo "=== [3/5] Reusing existing codecs from $WORK_DIR/codecs ==="
