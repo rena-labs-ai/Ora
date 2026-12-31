@@ -295,6 +295,7 @@ def prepare_datasets(
             f"--new_repo_id={repo_id}",
             f"--new_root={merged}",
             "--operation.type=merge",
+            "--operation.concatenate_videos=false",
             f"--operation.repo_ids={json.dumps([r for r, _ in converted])}",
             f"--operation.roots={json.dumps([str(p) for _, p in converted])}",
         ],
