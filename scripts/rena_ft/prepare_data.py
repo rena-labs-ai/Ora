@@ -169,6 +169,37 @@ def recompute_relative_stats(repo_id: str, root: Path, chunk_size: int) -> None:
         raise RuntimeError(f"Expected quantile stats in {root}/meta/stats.json")
 
 
+def _needs_h264_reencode(root: Path) -> bool:
+    info = json.loads((root / "meta/info.json").read_text())
+    for feature in info.get("features", {}).values():
+        if feature.get("dtype") != "video":
+            continue
+        codec = (feature.get("info") or {}).get("video.codec")
+        if codec and codec != "h264":
+            return True
+    return False
+
+
+def _reencode_to_h264(repo_id: str, root: Path) -> None:
+    """Normalize non-h264 datasets (e.g. legacy av1 lab sets) so multi-dataset merge succeeds."""
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "lerobot.scripts.lerobot_edit_dataset",
+            f"--repo_id={repo_id}",
+            f"--root={root}",
+            f"--new_root={root}",
+            "--operation.type=reencode_videos",
+            "--operation.rgb_encoder.vcodec=h264",
+            "--operation.rgb_encoder.pix_fmt=yuv420p",
+            "--operation.num_workers=8",
+            "--operation.overwrite=true",
+        ],
+        check=True,
+    )
+
+
 def _convert_one(
     src: Path, dest: Path, repo_id: str, chunk_size: int, *, compute_stats: bool
 ) -> Path:
@@ -193,6 +224,8 @@ def _convert_one(
         check=True,
     )
     shutil.rmtree(f"{tmp}_old", ignore_errors=True)
+    if _needs_h264_reencode(tmp):
+        _reencode_to_h264(repo_id, tmp)
     if compute_stats:
         recompute_relative_stats(repo_id, tmp, chunk_size)
     (tmp / READY_MARKER).touch()

@@ -90,6 +90,20 @@ def test_load_sources_and_hardlink_copy(tmp_path: Path) -> None:
     assert src_mp4.stat().st_ino == dst_mp4.stat().st_ino
 
 
+def test_needs_h264_reencode_detects_av1_only(tmp_path: Path) -> None:
+    meta = tmp_path / "meta"
+    meta.mkdir()
+    (meta / "info.json").write_text(
+        json.dumps({"features": {"observation.images.image_0": {"dtype": "video", "info": {"video.codec": "av1"}}}})
+    )
+    assert prepare_data._needs_h264_reencode(tmp_path) is True
+
+    (meta / "info.json").write_text(
+        json.dumps({"features": {"observation.images.image_0": {"dtype": "video", "info": {"video.codec": "h264"}}}})
+    )
+    assert prepare_data._needs_h264_reencode(tmp_path) is False
+
+
 def test_extract_relative_chunks_respects_episode_boundaries_and_gripper(tmp_path: Path) -> None:
     data = tmp_path / "data/chunk-000"
     data.mkdir(parents=True)
